@@ -1,6 +1,6 @@
-# Every day, map the newest stable official npm release back to its public
-# xai-org/grok-build source sync. Build both iOS layouts before atomically
-# pushing the pin commit and release tag.
+# Every day, check @xai-official/grok@latest on npm, validate the retargeted
+# iOS binary + shim + dual .deb packages in a temporary tree, then atomically
+# commit the new pin, tag it, and publish the GitHub Release.
 
 name: Follow upstream
 
@@ -20,7 +20,7 @@ concurrency:
 jobs:
   pin:
     runs-on: macos-26
-    timeout-minutes: 180
+    timeout-minutes: 45
 
     steps:
       - name: Check out packaging repo
@@ -29,12 +29,22 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Find newest stable source
+      - name: Select newest Xcode
+        run: |
+          latest="$(find /Applications -maxdepth 1 -type d -name 'Xcode*.app' -print | sort -V | tail -n1)"
+          sudo xcode-select -s "$latest/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install packaging tools
+        run: brew install ldid dpkg
+
+      - name: Validate and adopt newest stable npm release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           current_version="$(make --no-print-directory print-version)"
-          echo "current $current_version @ $(make --no-print-directory print-upstream)"
+          echo "current $current_version ($(make --no-print-directory print-upstream))"
           ./scripts/follow-upstream.sh
           if git diff --quiet -- configuration/upstream.env configuration/version.txt; then
             echo "changed=false" >>"$GITHUB_ENV"
@@ -52,7 +62,6 @@ jobs:
               {
                 echo "publish=true"
                 echo "new_version=${current_version}"
-                echo "new_ref=$(make --no-print-directory print-upstream)"
               } >>"$GITHUB_ENV"
             else
               echo "publish=false" >>"$GITHUB_ENV"
@@ -60,51 +69,16 @@ jobs:
             exit 0
           fi
           new_version="$(make --no-print-directory print-version)"
-          new_ref="$(make --no-print-directory print-upstream)"
           if git rev-parse "refs/tags/v${new_version}" >/dev/null 2>&1; then
             echo "tag v${new_version} already exists at a different packaging state" >&2
             exit 1
           fi
-          echo "selected $new_version @ $new_ref"
+          echo "selected $new_version ($(make --no-print-directory print-upstream))"
           {
             echo "changed=true"
             echo "publish=true"
             echo "new_version=${new_version}"
-            echo "new_ref=${new_ref}"
           } >>"$GITHUB_ENV"
-
-      - name: Select newest Xcode
-        if: env.publish == 'true'
-        run: |
-          latest="$(find /Applications -maxdepth 1 -type d -name 'Xcode*.app' -print | sort -V | tail -n1)"
-          sudo xcode-select -s "$latest/Contents/Developer"
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-
-      - name: Install packaging tools
-        if: env.publish == 'true'
-        run: brew install ldid dpkg
-
-      - name: Read Rust toolchain
-        if: env.publish == 'true'
-        id: rust
-        run: |
-          toolchain="$(sed -n 's/^RUST_TOOLCHAIN=//p' configuration/upstream.env)"
-          test -n "$toolchain"
-          echo "toolchain=$toolchain" >>"$GITHUB_OUTPUT"
-
-      - name: Install Rust
-        if: env.publish == 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust.outputs.toolchain }}
-          targets: aarch64-apple-ios
-
-      - name: Install DotSlash
-        if: env.publish == 'true'
-        run: |
-          cargo install dotslash --locked
-          /usr/bin/env dotslash --help >/dev/null
 
       - name: Build and verify both packages
         if: env.publish == 'true'
@@ -121,7 +95,7 @@ jobs:
           git add configuration/upstream.env configuration/version.txt
           git commit -m "Bump upstream to v${new_version}
 
-          xai-org/grok-build ${new_ref}
+          $(make --no-print-directory print-upstream)
           "
           git tag "v${new_version}"
           git push --atomic origin HEAD:main "refs/tags/v${new_version}"

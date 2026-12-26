@@ -1,8 +1,8 @@
 # grok
 
-[Grok Build](https://github.com/xai-org/grok-build) — SpaceXAI's terminal coding
-agent — built for iOS on custom firmware and installed as `grok`. One arm64 build,
-packaged for both **roothide** and **rootless** bootstraps.
+[Grok Build](https://x.ai/cli) — SpaceXAI's terminal coding agent — packaged
+for iOS on custom firmware and installed as `grok`. One arm64 build, packaged
+for both **roothide** and **rootless** bootstraps.
 
 ## Install
 
@@ -24,24 +24,20 @@ in a terminal on device.
 
 ## What this repository is
 
-Packaging, not a fork. There is no application source here: the build fetches
-grok-build at a pinned commit, applies the patches in `patches/`, cross-compiles
-for `aarch64-apple-ios`, and produces the two packages.
-
-The Rust binary is **not** linked with RootHide's libvroot. C tools in the
-bootstrap (git, bash) can keep writing `/bin/sh` on roothide because vroot
-rewrites those APIs at compile time; this process talks to libSystem directly,
-so it resolves RootHide through the `.jbroot` link installed beside Mach-O
-files and probes the fixed `/var/jb` prefix separately for rootless. See
-`AGENTS.md`.
+Packaging, not a fork. No upstream binaries or application source are checked
+in here: the build fetches the integrity-pinned `@xai-official/grok-darwin-arm64`
+release from npm, retargets the Mach-O executable to iOS in place, compiles a
+minimal Objective-C/C compatibility shim (`shim/compat.m` → `s.dylib`) for macOS-only
+desktop symbols, verifies every imported symbol against the iOS SDK and shim,
+and wraps the payload in a bootstrap-aware Mach-O launcher.
 
 ## Build it yourself
 
-Needs macOS with Xcode, Rust (rustup), plus `ldid` and `dpkg`
+Needs macOS with Xcode, Node.js, Python 3, plus `ldid` and `dpkg`
 (`brew install ldid dpkg`).
 
 ```sh
-make check     # scripts, config, patch set
+make check     # scripts, config, patcher tests, skill policy
 make debs      # both packages + SHA256SUMS, into build/Packages
 ```
 
@@ -56,15 +52,13 @@ make install
 
 ## Upstream tracking
 
-The daily workflow checks the official npm `latest` version every day,
-selects the newest npm-published stable version with public source at or below
-that channel, replays the complete iOS patch
-stack, and publishes only after both packages pass the release build. It never
-downgrades a pin that is already newer than the stable npm channel. Public
-source syncs can skip npm versions, so the package can lag npm latest until
-a matching source snapshot is available.
+The daily workflow checks `@xai-official/grok@latest` on npm, resolves the
+matching `@xai-official/grok-darwin-arm64` tarball and SHA-512 integrity,
+validates the full iOS retargeting, symbol-resolution check, and dual-layout
+`.deb` build in a temporary tree, and publishes a new Release only when every
+check passes.
 
 ## Credits
 
 Grok Build is by SpaceXAI, Apache-2.0. This repository only packages it; the
-iOS patches are MIT.
+iOS shim and packaging scripts are MIT.

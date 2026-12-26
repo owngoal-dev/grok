@@ -24,7 +24,7 @@ concurrency:
 jobs:
   deb:
     runs-on: macos-26
-    timeout-minutes: 180
+    timeout-minutes: 45
 
     steps:
       - name: Check out grok
@@ -43,33 +43,12 @@ jobs:
           ldid -h 2>&1 | head -n1 || true
           dpkg-deb --version | head -n1
 
-      - name: Read Rust toolchain
-        id: rust
-        run: |
-          toolchain="$(sed -n 's/^RUST_TOOLCHAIN=//p' configuration/upstream.env)"
-          test -n "$toolchain"
-          echo "toolchain=$toolchain" >>"$GITHUB_OUTPUT"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust.outputs.toolchain }}
-          targets: aarch64-apple-ios
-
-      - name: Install DotSlash
-        run: |
-          cargo install dotslash --locked
-          /usr/bin/env dotslash --help >/dev/null
-
       - name: Set version from tag
         if: github.ref_type == 'tag'
         run: make set-version VERSION="${GITHUB_REF_NAME}"
 
-      - name: Validate scripts, config, and patch set
+      - name: Validate scripts, config, and patcher
         run: make check
-
-      - name: Prepare patched source
-        run: make source
 
       - name: Build packages
         run: make debs

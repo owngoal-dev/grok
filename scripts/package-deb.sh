@@ -25,8 +25,8 @@ source "$repository_root/configuration/upstream.env"
 
 : "${PROGRAM:?}"
 : "${MIN_IOS:?}"
-: "${UPSTREAM_REF:?}"
-: "${CARGO_BIN:?}"
+: "${UPSTREAM_PACKAGE:?}"
+: "${UPSTREAM_VERSION:?}"
 
 package_id="${PACKAGE_ID:-wiki.qaq.grok}"
 control_template="$repository_root/packaging/DEBIAN/control"
@@ -40,7 +40,10 @@ for input in "$control_template" "$entitlements" "$launcher_source" "$system_con
 done
 
 [[ -d "$payload" ]] || { echo "error: no payload directory at $payload" >&2; exit 66; }
-[[ -f "$payload/$PROGRAM" ]] || { echo "error: payload has no $PROGRAM" >&2; exit 66; }
+[[ -x "$payload/$PROGRAM" && -f "$payload/s.dylib" ]] || {
+    echo "error: incomplete payload at $payload" >&2
+    exit 66
+}
 
 [[ "$output_deb" == *.deb ]] || { echo "error: output must end in .deb" >&2; exit 64; }
 [[ "$package_id" =~ ^[a-z0-9][a-z0-9+.-]+$ ]] || { echo "error: invalid package id" >&2; exit 64; }
@@ -53,7 +56,7 @@ iphoneos-arm64:/var/jb | iphoneos-arm64e:) ;;
 *) echo "error: architecture and install prefix name different bootstrap layouts" >&2; exit 64 ;;
 esac
 
-for tool in ldid dpkg-deb xcrun vtool; do
+for tool in ldid dpkg-deb xcrun vtool otool; do
     command -v "$tool" >/dev/null || { echo "error: $tool is not installed" >&2; exit 69; }
 done
 
@@ -77,10 +80,24 @@ debian="$staging/DEBIAN"
 installed_root="$staging$install_prefix"
 installed_libexec="$installed_root/usr/libexec/$PROGRAM"
 installed_launcher="$installed_root/usr/bin/$PROGRAM"
+installed_docs="$installed_root/usr/share/doc/$PROGRAM"
 installed_system_config="$installed_root/etc/grok/managed_config.toml"
-mkdir -p "$debian" "$(dirname "$installed_libexec")" "$(dirname "$installed_launcher")" "$(dirname "$installed_system_config")"
+mkdir -p "$debian" "$installed_libexec" "$(dirname "$installed_launcher")" "$installed_docs" "$(dirname "$installed_system_config")"
 
-/usr/bin/ditto "$payload" "$installed_libexec"
+/usr/bin/ditto "$payload/$PROGRAM" "$installed_libexec/$PROGRAM"
+shopt -s nullglob
+for library in "$payload"/*.dylib; do
+    /usr/bin/ditto "$library" "$installed_libexec/$(basename "$library")"
+done
+shopt -u nullglob
+
+for doc in THIRD_PARTY_NOTICES.md UPSTREAM-README.md UPSTREAM-SHA256; do
+    if [[ -f "$payload/$doc" ]]; then
+        /usr/bin/ditto "$payload/$doc" "$installed_docs/$doc"
+        chmod 0644 "$installed_docs/$doc"
+    fi
+done
+
 sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
 xcrun clang -target "arm64-apple-ios$MIN_IOS" -isysroot "$sdk_path" -Os -fvisibility=hidden \
     "-DOG_PROGRAM=\"$PROGRAM\"" "-DOG_STATIC_PREFIX=\"$install_prefix\"" \
@@ -121,15 +138,15 @@ for executable in "$installed_launcher" "$installed_libexec/$PROGRAM"; do
     }
 done
 
+otool -L "$installed_libexec/$PROGRAM" | grep -q '@executable_path/s.dylib'
+
 installed_size="$(du -sk "$installed_root" | awk '{print $1}')"
-upstream_label="${UPSTREAM_REPO##*/}@${UPSTREAM_REF:0:12}"
 sed \
     -e "s|@PACKAGE_ID@|$package_id|g" \
     -e "s|@VERSION@|$version|g" \
     -e "s|@ARCHITECTURE@|$architecture|g" \
     -e "s|@INSTALLED_SIZE@|$installed_size|g" \
     -e "s|@MIN_IOS@|$MIN_IOS|g" \
-    -e "s|@UPSTREAM@|$upstream_label|g" \
     "$control_template" >"$debian/control"
 chmod 0644 "$debian/control"
 if grep -q '@[A-Z_]*@' "$debian/control"; then
@@ -147,6 +164,7 @@ contents="$(dpkg-deb --contents "$temporary_deb")"
 for path in \
     "$install_prefix/usr/bin/$PROGRAM" \
     "$install_prefix/usr/libexec/$PROGRAM/$PROGRAM" \
+    "$install_prefix/usr/libexec/$PROGRAM/s.dylib" \
     "$install_prefix/etc/grok/managed_config.toml"; do
     grep -qF ".$path" <<<"$contents" || {
         echo "error: package is missing $path" >&2

@@ -16,7 +16,8 @@ template="$repository_root/packaging/release-notes.md"
 # shellcheck source=../configuration/upstream.env
 source "$repository_root/configuration/upstream.env"
 
-: "${UPSTREAM_REF:?}"
+: "${UPSTREAM_PACKAGE:?}"
+: "${UPSTREAM_VERSION:?}"
 : "${MIN_IOS:?}"
 
 [[ -f "$template" ]] || { echo "error: missing $template" >&2; exit 66; }
@@ -30,8 +31,8 @@ rendered="$(
         -e "s|@PACKAGE_ID@|$package_id|g" \
         -e "s|@VERSION@|$version|g" \
         -e "s|@TAG@|$tag|g" \
-        -e "s|@UPSTREAM_REF@|$UPSTREAM_REF|g" \
-        -e "s|@UPSTREAM_SHORT@|${UPSTREAM_REF:0:7}|g" \
+        -e "s|@UPSTREAM_PACKAGE@|$UPSTREAM_PACKAGE|g" \
+        -e "s|@UPSTREAM_VERSION@|$UPSTREAM_VERSION|g" \
         -e "s|@MIN_IOS_MAJOR@|${MIN_IOS%%.*}|g" \
         "$template"
 )"
