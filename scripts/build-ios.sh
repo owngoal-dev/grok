@@ -1,182 +1,94 @@
 #!/usr/bin/env bash
 #
-# Cross-compile the Cargo product for iOS out of a prepared source tree, verify
-# the result is really an iOS binary, and assemble a payload directory.
-#
-# Prints the payload directory on stdout (the last line). Its contents are
-# exactly what lands in <prefix>/usr/libexec/<program>.
+# Retarget the fetched macOS arm64 Grok Build binary to iOS, compile the C
+# compatibility shim (s.dylib + unique forwarding aliases), and verify that
+# every imported symbol resolves cleanly for arm64-apple-ios$MIN_IOS.
 
 set -Eeuo pipefail
 
-if [[ "$#" -ne 2 ]]; then
-    echo "usage: $0 <src-dir> <scratch-dir>" >&2
-    exit 64
-fi
-
-src_dir="$1"
-scratch_dir="$2"
-repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # shellcheck source=../configuration/upstream.env
-source "$repository_root/configuration/upstream.env"
+source "$root/configuration/upstream.env"
 
-: "${CARGO_DIR:?}"
-: "${CARGO_PACKAGE:?}"
-: "${CARGO_BIN:?}"
+: "${UPSTREAM_VERSION:?}"
 : "${PROGRAM:?}"
 : "${MIN_IOS:?}"
 : "${ARCH:?}"
-: "${RUST_TOOLCHAIN:?}"
 
-cargo_root="$src_dir/$CARGO_DIR"
-[[ -f "$cargo_root/Cargo.toml" ]] || {
-    echo "error: $cargo_root is not a prepared Cargo tree (run scripts/prepare-source.sh)" >&2
-    exit 66
-}
-
-sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
-[[ -d "$sdk_path" ]] || { echo "error: no iPhoneOS SDK; install Xcode" >&2; exit 69; }
-
-# rustc's apple-ios target is aarch64-apple-ios, not arm64-apple-ios.
-case "$ARCH" in
-arm64) rust_target="aarch64-apple-ios" ;;
-*)     rust_target="$ARCH-apple-ios" ;;
-esac
-
-echo "building $CARGO_PACKAGE ($CARGO_BIN) for $rust_target (iOS $MIN_IOS)" >&2
-echo "  SDK:       $sdk_path" >&2
-echo "  toolchain: $RUST_TOOLCHAIN" >&2
-
-command -v rustup >/dev/null || { echo "error: rustup is not installed" >&2; exit 69; }
-rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal >&2
-rustup target add "$rust_target" --toolchain "$RUST_TOOLCHAIN" >&2
-# Select the same compiler for Cargo and nested build-script commands, even
-# when a standalone system Cargo precedes rustup on PATH.
-toolchain_rustc="$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
-PATH="$(dirname "$toolchain_rustc"):$PATH"
-export PATH
-
-export SDKROOT="$sdk_path"
-export IPHONEOS_DEPLOYMENT_TARGET="$MIN_IOS"
-unset MACOSX_DEPLOYMENT_TARGET
-# Stop pkg-config from feeding macOS .pc files into an iOS link.
-export PKG_CONFIG_ALLOW_CROSS=1
-unset PKG_CONFIG_PATH PKG_CONFIG_LIBDIR || true
-
-mkdir -p "$scratch_dir"
-cargo_home="$scratch_dir/cargo-home"
-mkdir -p "$cargo_home"
-export CARGO_HOME="$cargo_home"
-export CARGO_TARGET_DIR="$scratch_dir/target"
-# rustc embeds source paths (panic locations, debug info) for the checkout and
-# every registry crate. Remap them so the binary does not carry the build
-# machine's directories. Upstream sets no rustflags for the iOS target, so
-# exporting RUSTFLAGS drops nothing.
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$src_dir=/src --remap-path-prefix=$scratch_dir=/build"
-
-# Release builds embed ripgrep in both the tools and shell crates. Upstream has
-# no ios-aarch64 release asset, so build the exact version those crates declare
-# for the same target instead of letting either build script download a host
-# binary or disabling the bundled search path.
-tools_build_script="$cargo_root/crates/codegen/xai-grok-tools/build.rs"
-shell_build_script="$cargo_root/crates/codegen/xai-grok-shell/build.rs"
-for build_script in "$tools_build_script" "$shell_build_script"; do
-    [[ -f "$build_script" ]] || {
-        echo "error: missing ripgrep build script: $build_script" >&2
-        exit 66
-    }
+for tool in xcrun node python3 ldid otool vtool lipo dyld_info nm; do
+    command -v "$tool" >/dev/null || { echo "error: $tool is required" >&2; exit 69; }
 done
 
-tools_rg_version="$(sed -n 's/^const RG_VER: &str = "\([^"]*\)";$/\1/p' "$tools_build_script")"
-shell_rg_version="$(sed -n 's/^const RG_VER: &str = "\([^"]*\)";$/\1/p' "$shell_build_script")"
-[[ -n "$tools_rg_version" && "$tools_rg_version" == "$shell_rg_version" ]] || {
-    echo "error: Grok ripgrep versions are missing or disagree: tools='$tools_rg_version', shell='$shell_rg_version'" >&2
-    exit 65
-}
+upstream_dir="$root/build/upstream"
+payload="$root/build/payload"
+[[ -x "$upstream_dir/bin/$PROGRAM" ]] || { echo "error: run scripts/fetch-upstream.sh first" >&2; exit 66; }
 
-ripgrep_root="$scratch_dir/ripgrep-$tools_rg_version"
-ripgrep_binary="$ripgrep_root/bin/rg"
-if [[ ! -f "$ripgrep_binary" ]]; then
-    echo "building ripgrep $tools_rg_version for $rust_target" >&2
-    CARGO_TARGET_DIR="$scratch_dir/ripgrep-target" \
-        rustup run "$RUST_TOOLCHAIN" cargo install ripgrep \
-            --version "$tools_rg_version" \
-            --locked \
-            --target "$rust_target" \
-            --root "$ripgrep_root" \
-            --no-track >&2
-fi
-
-ripgrep_build_version="$(vtool -show-build "$ripgrep_binary" 2>/dev/null)"
-grep -qE '^ *platform (IOS|2)$' <<<"$ripgrep_build_version" || {
-    echo "error: embedded ripgrep is not an iOS binary: $ripgrep_binary" >&2
-    exit 65
-}
-[[ "$(lipo -archs "$ripgrep_binary")" == "$ARCH" ]] || {
-    echo "error: embedded ripgrep is not a $ARCH binary: $ripgrep_binary" >&2
-    exit 65
-}
-export GROK_TOOLS_BUNDLE_RG_PATH="$ripgrep_binary"
-export GROK_SHELL_BUNDLE_RG_PATH="$ripgrep_binary"
-
-# Host rustc would happily emit a darwin Mach-O if the target flag is dropped.
-# The vtool check below is the backstop; this is the front.
-(
-    cd "$cargo_root"
-    rustup run "$RUST_TOOLCHAIN" cargo build \
-        --release \
-        --target "$rust_target" \
-        --package "$CARGO_PACKAGE" \
-        --bin "$CARGO_BIN"
-) >&2
-
-executable="$CARGO_TARGET_DIR/$rust_target/release/$CARGO_BIN"
-[[ -f "$executable" ]] || { echo "error: build produced no $executable" >&2; exit 65; }
-
-build_version="$(vtool -show-build "$executable" 2>/dev/null)"
-grep -qE '^ *platform (IOS|2)$' <<<"$build_version" || {
-    echo "error: $executable is not an iOS binary:" >&2
-    sed 's/^/       /' <<<"$build_version" >&2
-    exit 65
-}
-
-architectures="$(lipo -archs "$executable")"
-[[ "$architectures" == "$ARCH" ]] || {
-    echo "error: expected a $ARCH binary, got '$architectures'" >&2
-    exit 65
-}
-
-for private_path in "$repository_root" "$src_dir" "$scratch_dir"; do
-    if strings "$executable" | grep -F "$private_path" >/dev/null; then
-        echo "error: $executable embeds private build path: $private_path" >&2
-        exit 65
-    fi
-done
-
-while read -r dependency; do
-    case "$dependency" in
-    @*) ;;
-    /usr/lib/* | /System/Library/Frameworks/*) ;;
-    *)
-        echo "error: $executable depends on a path iOS does not provide: $dependency" >&2
-        exit 65
-        ;;
-    esac
-done < <(otool -L "$executable" | tail -n +2 | awk '{print $1}')
-
-payload="$scratch_dir/payload"
 rm -rf -- "$payload"
 mkdir -p "$payload"
-/usr/bin/ditto "$executable" "$payload/$PROGRAM"
+/usr/bin/ditto "$upstream_dir/bin/$PROGRAM" "$payload/$PROGRAM"
+if [[ -f "$upstream_dir/package/THIRD_PARTY_NOTICES.md" ]]; then
+    /usr/bin/ditto "$upstream_dir/package/THIRD_PARTY_NOTICES.md" "$payload/THIRD_PARTY_NOTICES.md"
+fi
+if [[ -f "$upstream_dir/package/README.md" ]]; then
+    /usr/bin/ditto "$upstream_dir/package/README.md" "$payload/UPSTREAM-README.md"
+fi
+(cd "$upstream_dir/bin" && shasum -a 256 "$PROGRAM") >"$payload/UPSTREAM-SHA256"
 
-{
-    echo "built $PROGRAM: $architectures, iOS $MIN_IOS minimum, $(
-        du -h "$payload/$PROGRAM" | cut -f1 | tr -d ' '
-    )"
-    echo "payload ($(du -sh "$payload" | cut -f1 | tr -d ' ') total):"
-    (cd "$payload" && find . -maxdepth 1 -mindepth 1 | sed 's|^\./|  |')
-    echo "system dependencies:"
-    otool -L "$payload/$PROGRAM" | tail -n +2 | awk '{print "  " $1}'
-} >&2
+node "$root/scripts/patch-binary.mjs" "$payload/$PROGRAM" "$MIN_IOS"
 
-printf '%s\n' "$payload"
+sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+xcrun clang -target "$ARCH-apple-ios$MIN_IOS" -isysroot "$sdk" -dynamiclib -Os -Wall -Wextra \
+    "$root/shim/compat.m" \
+    -framework Foundation -framework CoreFoundation -lobjc \
+    -Wl,-install_name,@executable_path/s.dylib \
+    -Wl,-compatibility_version,1.0 -Wl,-current_version,1.0 \
+    -Wl,-reexport_library,"$sdk/usr/lib/libSystem.tbd" \
+    -Wl,-reexport_framework,Security \
+    -Wl,-reexport_framework,CoreGraphics \
+    -o "$payload/s.dylib"
+
+# Build unique forwarding aliases for each redirected macOS framework so
+# LC_LOAD_DYLIB never carries duplicate paths (which dyld rejects).
+shim_aliases=()
+while IFS= read -r dylib_path; do
+    case "$dylib_path" in
+    @executable_path/s.dylib) ;;
+    @executable_path/s-*.dylib)
+        alias_name="${dylib_path#@executable_path/}"
+        alias_name="${alias_name%.dylib}"
+        shim_aliases+=("$alias_name")
+        ;;
+    esac
+done < <(otool -L "$payload/$PROGRAM" | awk 'NR>1 {print $1}')
+
+for alias in "${shim_aliases[@]}"; do
+    xcrun clang -target "$ARCH-apple-ios$MIN_IOS" -isysroot "$sdk" -dynamiclib -Os \
+        -x c /dev/null \
+        -Wl,-install_name,"@executable_path/${alias}.dylib" \
+        -Wl,-compatibility_version,1.0 -Wl,-current_version,1.0 \
+        -Wl,-reexport_library,"$payload/s.dylib" \
+        -o "$payload/${alias}.dylib"
+done
+
+chmod 0755 "$payload/$PROGRAM" "$payload"/*.dylib
+
+# Ad-hoc sign before dyld_info inspection so LC_CODE_SIGNATURE is valid.
+ldid -S"$root/packaging/${PROGRAM}.entitlements" -Cadhoc "$payload/$PROGRAM"
+for library in "$payload"/*.dylib; do
+    ldid -S -Cadhoc "$library"
+done
+
+grep -qE '^ *platform (IOS|2)$' < <(vtool -show-build "$payload/$PROGRAM")
+[[ "$(lipo -archs "$payload/$PROGRAM")" == "$ARCH" ]]
+otool -L "$payload/$PROGRAM" | grep -q '@executable_path/s.dylib'
+! otool -L "$payload/$PROGRAM" | grep -q '/Versions/'
+nm -gU "$payload/s.dylib" | grep -q ' T _FSEventStreamCreate$'
+nm -gU "$payload/s.dylib" | grep -q ' T _SecTrustSettingsCopyCertificates$'
+nm -gU "$payload/s.dylib" | grep -q ' T _CGMainDisplayID$'
+nm -gU "$payload/s.dylib" | grep -q ' T _IOPMAssertionCreateWithName$'
+nm -gU "$payload/s.dylib" | grep -q ' T _AudioComponentFindNext$'
+nm -gU "$payload/s.dylib" | grep -q ' T _AudioObjectGetPropertyData$'
+
+python3 "$root/scripts/verify-imports.py" "$payload/$PROGRAM" "$payload" "$MIN_IOS"
+
+echo "built Grok Build $UPSTREAM_VERSION iOS payload ($(du -sh "$payload" | cut -f1))"

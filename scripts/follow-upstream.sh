@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 #
-# Pin this packaging repo to the newest published stable source snapshot
-# at or below the @xai-official/grok npm latest channel. xai-org/grok-build intentionally has
-# no release tags, so the crate's lockstepped version is the source-side join.
+# Validate a newer stable @xai-official/grok npm release before updating
+# configuration/upstream.env and configuration/version.txt.
 #
-#   scripts/follow-upstream.sh           # update configuration/ if newer
+# Note: @xai-official/grok@latest carries the stable channel version; the
+# platform binary package (@xai-official/grok-darwin-arm64) is resolved at that
+# exact version rather than its own dist-tag.
+#
+#   scripts/follow-upstream.sh           # validate full iOS build and update pin
 #   scripts/follow-upstream.sh --check   # exit 1 when a newer stable exists
-#   scripts/follow-upstream.sh --dry-run # print the candidate, change nothing
-#   scripts/follow-upstream.sh --print   # one line: version source-sha
+#   scripts/follow-upstream.sh --dry-run # print candidate without changing pin
 
 set -Eeuo pipefail
 
@@ -16,122 +18,94 @@ case "${1:-}" in
 "") ;;
 --check) mode=check ;;
 --dry-run) mode=dry-run ;;
---print) mode=print ;;
--h | --help)
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
-    exit 0
-    ;;
 *)
-    echo "usage: $0 [--check|--dry-run|--print]" >&2
+    echo "usage: $0 [--check|--dry-run]" >&2
     exit 64
     ;;
 esac
 
-repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # shellcheck source=../configuration/upstream.env
-source "$repository_root/configuration/upstream.env"
+source "$root/configuration/upstream.env"
 
-: "${UPSTREAM_REPO:?}"
-: "${UPSTREAM_REF:?}"
-: "${RUST_TOOLCHAIN:?}"
+: "${UPSTREAM_PACKAGE:?}"
+: "${UPSTREAM_VERSION:?}"
+: "${UPSTREAM_INTEGRITY:?}"
 
-for tool in git npm python3; do
-    command -v "$tool" >/dev/null || { echo "error: $tool is not installed" >&2; exit 69; }
+for tool in npm node python3; do
+    command -v "$tool" >/dev/null || { echo "error: $tool is required" >&2; exit 69; }
 done
 
-current_version="$(tr -d '[:space:]' <"$repository_root/configuration/version.txt")"
+current_version="$(tr -d '[:space:]' <"$root/configuration/version.txt")"
 current_upstream_version="${current_version%%-*}"
-upstream_version="$(npm view @xai-official/grok@latest version --json | python3 -c 'import json,sys; print(json.load(sys.stdin))')"
-[[ "$upstream_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-    echo "error: npm latest is not a stable X.Y.Z version: $upstream_version" >&2
-    exit 65
-}
 
-candidate_repo="$(mktemp -d "${TMPDIR:-/tmp}/grok-upstream.XXXXXX")"
-trap 'rm -rf -- "$candidate_repo"' EXIT
-git -C "$candidate_repo" init --quiet
-git -C "$candidate_repo" remote add origin "$UPSTREAM_REPO"
-git -C "$candidate_repo" fetch --quiet --depth 100 origin refs/heads/main
+latest_version="$(npm view @xai-official/grok@latest version --json | node -e '
+    const v = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    if (typeof v !== "string" || !/^\d+\.\d+\.\d+$/.test(v))
+        throw new Error(`@xai-official/grok@latest is not a stable X.Y.Z version: ${v}`);
+    process.stdout.write(v);
+')"
 
-# Public source syncs skip some npm releases. Choose the newest published
-# stable source version no newer than npm's latest channel.
-published_versions="$(npm view @xai-official/grok versions --json)"
-selection="$(printf '%s' "$published_versions" | python3 "$repository_root/scripts/select-upstream.py" "$candidate_repo" "$upstream_version")"
-npm_latest="$upstream_version"
-read -r upstream_version upstream_ref <<<"$selection"
-if [[ "$upstream_version" != "$npm_latest" ]]; then
-    echo "npm latest $npm_latest has no matching public source; selected available stable $upstream_version" >&2
-fi
+is_newer="$(node -e '
+    const a = process.argv[1].split(".").map(Number);
+    const b = process.argv[2].split(".").map(Number);
+    for (let i = 0; i < 3; i++) {
+        if (a[i] !== b[i]) { process.stdout.write(a[i] > b[i] ? "1" : "0"); process.exit(0); }
+    }
+    process.stdout.write("0");
+' "$latest_version" "$current_upstream_version")"
 
-if [[ "$mode" == "print" ]]; then
-    printf '%s %s\n' "$upstream_version" "$upstream_ref"
+if [[ "$is_newer" != "1" ]]; then
+    echo "no newer stable release than $current_upstream_version (npm latest: $latest_version)"
     exit 0
 fi
 
-echo "current:  $current_version @ $UPSTREAM_REF"
-echo "upstream: $upstream_version @ $upstream_ref"
+metadata="$(npm view "${UPSTREAM_PACKAGE}@${latest_version}" version dist.integrity --json)"
+integrity="$(node -e '
+    const m = JSON.parse(process.argv[1]);
+    if (m.version !== process.argv[2])
+        throw new Error(`version mismatch: got ${m.version}, expected ${process.argv[2]}`);
+    const integrity = m["dist.integrity"];
+    if (typeof integrity !== "string" || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity))
+        throw new Error(`invalid SHA-512 integrity: ${integrity}`);
+    process.stdout.write(integrity);
+' "$metadata" "$latest_version")"
 
-version_order="$(python3 - "$upstream_version" "$current_upstream_version" <<'PY'
-import sys
-candidate = tuple(map(int, sys.argv[1].split(".")))
-current = tuple(map(int, sys.argv[2].split(".")))
-print((candidate > current) - (candidate < current))
-PY
-)"
-if (( version_order <= 0 )); then
-    echo "no newer stable version than $current_upstream_version"
-    exit 0
-fi
-
+echo "candidate: ${UPSTREAM_PACKAGE}@${latest_version}"
 if [[ "$mode" == "check" ]]; then
-    echo "pin is behind stable $upstream_version"
     exit 1
 fi
-
-git -C "$candidate_repo" checkout --quiet --detach "$upstream_ref"
-for patch in "$repository_root"/patches/*.patch; do
-    git -C "$candidate_repo" apply --whitespace=nowarn "$patch" || {
-        echo "error: $(basename "$patch") does not apply to stable $upstream_version ($upstream_ref)" >&2
-        exit 65
-    }
-done
-
-candidate_toolchain="$(python3 - "$candidate_repo/rust-toolchain.toml" <<'PY'
-import sys, tomllib
-with open(sys.argv[1], "rb") as source:
-    print(tomllib.load(source)["toolchain"]["channel"])
-PY
-)"
-[[ -n "$candidate_toolchain" ]] || {
-    echo "error: stable source has no Rust toolchain channel" >&2
-    exit 65
-}
-
 if [[ "$mode" == "dry-run" ]]; then
-    echo "dry-run: would pin $upstream_ref, version $upstream_version, rustc $candidate_toolchain"
+    echo "dry-run: would pin $latest_version ($integrity)"
     exit 0
 fi
 
-python3 - "$repository_root/configuration/upstream.env" "$upstream_ref" "$candidate_toolchain" <<'PY'
+candidate_root="$(mktemp -d "${TMPDIR:-/tmp}/grok-upstream.XXXXXX")"
+trap 'rm -rf -- "$candidate_root"' EXIT
+cp -R "$root/configuration" "$root/scripts" "$root/packaging" "$root/shim" "$root/docs" "$root/makefile" "$root/AGENTS.md" "$candidate_root/"
+ln -s AGENTS.md "$candidate_root/CLAUDE.md"
+
+python3 - "$candidate_root" "$latest_version" "$integrity" <<'PY'
 from pathlib import Path
 import sys
 
-path = Path(sys.argv[1])
-replacements = {"UPSTREAM_REF": sys.argv[2], "RUST_TOOLCHAIN": sys.argv[3]}
-seen = set()
-lines = []
-for line in path.read_text().splitlines(keepends=True):
-    key = line.split("=", 1)[0]
-    if key in replacements:
-        lines.append(f"{key}={replacements[key]}\n")
-        seen.add(key)
-    else:
-        lines.append(line)
-missing = replacements.keys() - seen
-if missing:
-    raise SystemExit(f"{path} is missing: {', '.join(sorted(missing))}")
-path.write_text("".join(lines))
+root = Path(sys.argv[1])
+path = root / "configuration/upstream.env"
+replacements = {"UPSTREAM_VERSION": sys.argv[2], "UPSTREAM_INTEGRITY": sys.argv[3]}
+lines = path.read_text().splitlines()
+for key, value in replacements.items():
+    matches = [index for index, line in enumerate(lines) if line.startswith(key + "=")]
+    if len(matches) != 1:
+        raise SystemExit(f"expected exactly one {key}")
+    lines[matches[0]] = f"{key}={value}"
+path.write_text("\n".join(lines) + "\n")
+(root / "configuration/version.txt").write_text(sys.argv[2] + "\n")
 PY
-"$repository_root/scripts/apply-version.sh" "$upstream_version"
-make -C "$repository_root" source
-echo "ready to tag v$upstream_version"
+
+# Full validation: check, fetch, Mach-O patch, shim compile, symbol link check,
+# and dual-layout .deb packaging must all pass before mutating the pin.
+make -C "$candidate_root" check debs
+
+cp "$candidate_root/configuration/upstream.env" "$root/configuration/upstream.env"
+cp "$candidate_root/configuration/version.txt" "$root/configuration/version.txt"
+echo "validated and pinned Grok Build $latest_version"

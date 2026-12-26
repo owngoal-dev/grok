@@ -1,236 +1,155 @@
 # grok — Agent Notes
 
-[Grok Build](https://github.com/xai-org/grok-build) — SpaceXAI's terminal coding
-agent — built for iOS 15+ on custom firmware and installed as `grok`, for both
-**roothide** and **rootless** bootstraps.
+[Grok Build](https://x.ai/cli) — SpaceXAI's terminal coding agent — packaged
+for iOS 15+ on custom firmware and installed as `grok`, for both **roothide**
+and **rootless** bootstraps.
 
-This repository holds **no application source**. It fetches grok-build at a
-pinned commit, applies `patches/`, cross-compiles for `aarch64-apple-ios`, and
-packages. Everything runs through `scripts/`, so CI and a local checkout
-execute the same code.
+Upstream stopped syncing public source to `xai-org/grok-build` after `1.0.45`
+while continuing to publish native arm64 releases on npm under
+`@xai-official/grok-darwin-arm64`. This repository holds **no upstream binary
+or application source**. It fetches the integrity-pinned npm package,
+decompresses `bin/grok.br`, retargets the Mach-O to iOS in place, compiles the
+iOS compatibility shim (`s.dylib` and its unique forwarding aliases), verifies
+every imported symbol against the iOS SDK and shim, and packages both layouts.
 
 ## Hard rules
 
-- **Not a fork.** Never vendor grok-build source here. Every change to it is a
-  patch in `patches/`, applied by `scripts/prepare-source.sh` to a fresh
-  checkout of `UPSTREAM_REF`. Keep patches small and single-purpose.
-- **`UPSTREAM_REF` is a full commit sha**, not a branch. Bump with
-  `make bump-upstream REF=…`.
+- **Treat the npm SHA-512 integrity as the pinned upstream input.** Never
+  commit upstream binaries. Update `UPSTREAM_VERSION` and `UPSTREAM_INTEGRITY`
+  through `make follow-upstream`, which validates the full build and both `.deb`
+  packages in a scratch tree before changing the pin.
+- **Generic, structural Mach-O retargeting only.** Never hardcode binary
+  offsets or per-version symbol tables. `scripts/patch-binary.mjs` rewrites
+  `LC_BUILD_VERSION` and `LC_LOAD_DYLIB` structurally and fails loudly on any
+  unrecognized library dependency. `scripts/verify-imports.py` link-checks every
+  imported symbol against `arm64-apple-ios$MIN_IOS` and the built shim before
+  packaging.
+- **No duplicate `LC_LOAD_DYLIB` paths.** Apple's dyld rejects executables that
+  link the same dylib path twice. Keep `libSystem.B.dylib` mapped to
+  `@executable_path/s.dylib` and map each redirected macOS framework to its own
+  unique `@executable_path/s-*.dylib` re-exporting `s.dylib`, with
+  `compatibility_version` / `current_version` reset to `1.0.0`.
 - **One arm64 binary backs both packages.** arm64 runs on every arm64e device
   and the reverse is not true. The two `.deb` architectures name a *bootstrap
   layout*, not a CPU: `iphoneos-arm64` is rootless, `iphoneos-arm64e` is
   roothide. Never build an arm64e slice for the "arm64e" package.
-- **Never hardcode a bootstrap path in patched source.** Probe for the file and
-  take the first that exists. Prefix substitution belongs in *packaging*
-  (`@PREFIX@`), not in Rust.
 - **Versions live in `configuration/version.txt` only.** `X.Y.Z` tracks
-  upstream's crate version; `X.Y.Z-N` is a packaging-only respin.
-- **Current payload uses physical paths.** Re-evaluate official vroot for a
-  RootHide port, but change its launcher and all path consumers together. See below.
+  upstream's npm version; `X.Y.Z-N` is a packaging-only respin.
 - **`CLAUDE.md` is a symlink to `AGENTS.md`**, never a file of its own. One
   set of notes, two names; `make check` enforces it.
 - **Review for sensitive information before anything is uploaded or
-  published.** This is a reading job, not a regex. Before a push, a tag or
-  a release, have an agent (a subagent is fine) read the diff, the staged
-  package tree and `strings` of the built binary for credentials, private
-  keys, home or scratch paths, device identifiers and addresses. Nothing
-  goes out until that read comes back clean. There is deliberately no
-  script for this.
-- **Published packages come from the Release workflow only.** Local
-  `make debs` must keep working, to prove a build and to `make install` on a
-  device, but a `.deb` built on a laptop is never uploaded or attached to a
-  release: push the tag and let CI build, sign, review and publish.
+  published.** Inspect the diff and staged package tree for credentials, private
+  keys, home or scratch paths, device identifiers and addresses before pushing
+  or tagging.
+- **Published packages come from CI workflows only.** Local `make debs` proves a
+  build and supports `make install` on a device, but a `.deb` built locally is
+  never uploaded to a GitHub Release.
 
-## Current RootHide filesystem boundary
+## Compatibility shim (`shim/compat.m`)
 
-RootHide's one-line summary is `roothide = rootful + libvroot`.
+`s.dylib` is compiled for `arm64-apple-ios$MIN_IOS` and re-exports iOS
+`libSystem.tbd`, `Security.framework`, and `CoreGraphics.framework`. It provides
+safe iOS implementations for the macOS-only C APIs and AppKit Objective-C
+classes referenced by Grok's optional desktop subsystems:
 
-**libvroot** is a compile-time shim for C/C++ bootstrap programs. When Procursus
-builds git, bash, ssh, it rewrites ~200 path APIs (`open`, `stat`, `execve`,
-`posix_spawn`, …) so that `/bin/sh` and `/usr/bin/git` mean "those paths inside
-the randomized jbroot", and the real iOS root is reached at `/rootfs/...`.
-That is why a C program compiled into the bootstrap can keep writing `/bin/sh`
-and still work on roothide, and why git's hardcoded `/bin/sh` for credential
-helpers does **not** need a `/var/jb` patch on roothide.
+- **AppKit Objective-C classes**: lightweight `NSWorkspace`,
+  `NSWorkspaceOpenConfiguration`, `NSRunningApplication`, `NSPasteboard`, and
+  `NSPasteboardItem` stubs prevent `objc2-app-kit` class-lookup panics (such as
+  during `grok login --device-code` browser checks or pasteboard fallback) and
+  return benign failure values so CLI/OSC 52 paths continue cleanly.
 
-Rootless has no such shim. `/bin/sh` is simply absent (`/var/jb/bin/sh` → dash).
-That is the Procursus git `SHELL_PATH=$(MEMO_PREFIX).../bin/sh` patch.
-
-This binary is **Rust**. rustc talks to libSystem directly. It currently is not built
-with libvroot. Rust is not itself a reason to reject import rewriting (fish and
-coreutils use it); adopting it here requires checking all dependencies and replacing
-the physical-path launcher contract together. Consequences:
-
-- A vroot parent shell may export `SHELL=/bin/zsh`. That path is true *inside*
-  the parent, and a lie to this process: `is_executable("/bin/zsh")` looks at
-  the real rootfs and fails on both bootstraps.
-- On iOS, runtime lookup first derives RootHide candidates from the executable
-  directory: `.jbroot/bin` and `.jbroot/usr/bin`. RootHide's package manager
-  places that `.jbroot` link beside Mach-O files; the randomized jbroot is not
-  exposed through a stable `/var/jb` compatibility link.
-- Runtime lookup then probes `/var/jb/bin` and `/var/jb/usr/bin` for rootless.
-  Unprefixed `/bin` stays in the list for rootful and for a future
-  vroot-linked world we are not in.
-- **Packaging** is still two layouts. roothide dpkg unpacks an unprefixed tree
-  into the jbroot it picked this boot; rootless dpkg unpacks under `/var/jb`.
-  The architecture field (`iphoneos-arm64e` vs `iphoneos-arm64`) names that
-  layout. Do not infer the layout from a path probe. Ask
-  `dpkg --print-architecture`.
-
-Do not add `/var/jb` to patched source as "the rootless prefix". It is one
-candidate in a probe list.
-
-When an upstream release build embeds a helper executable but publishes no
-asset for iOS, cross-compile the exact upstream-declared helper version for the
-same target, validate its platform and architecture, and feed it through the
-upstream override contract. Never embed a Host binary or disable the feature
-to make the build pass.
-
-When a dependency intentionally reports an unsupported-platform error but an
-exhaustive `cfg` split prevents that target from compiling, extend only the
-platform-neutral branch needed to reach the existing error path. Do not enable
-another operating system's sandbox backend on iOS.
-
-When iOS shares a Darwin filesystem convention with macOS, widen only the
-path-classification helper that owns that convention. Do not globally alias
-iOS to macOS or enable desktop-only framework code.
-
-When an optional Unix facility has no iOS implementation, gate its dependency
-and implementation together, then route iOS through the product's existing
-explicit unsupported outcome. Do not patch a platform-specific dependency
-until its signal, ABI, and runtime contracts are actually supported.
-
-When an existing CoreAudio backend is otherwise platform-neutral, include iOS
-at the narrow module/re-export boundary and keep the same self-exec helper
-lifecycle. Do not duplicate the capture pipeline or fall back to a different
-audio transport solely to satisfy target cfgs.
-
-When a desktop-only detector exposes a different unsupported-target API, make
-the platform boundary return no observation and let the existing environment
-or terminal detection chain continue. Do not invent an iOS system preference
-or collapse the later fallbacks.
-
-## Layout
-
-```
-configuration/upstream.env   pinned ref, cargo package/bin, iOS floor, rustc
-configuration/version.txt    package version
-patches/NNNN-*.patch         applied in sorted order to a pristine checkout
-packaging/DEBIAN/control     control template (@PLACEHOLDER@ substituted)
-packaging/etc/grok/managed_config.toml  system defaults (vendor scans off, desktop bundles ignored)
-packaging/grok.entitlements  what the signed binary carries, and why
-packaging/grok.launcher.c    Mach-O /usr/bin/grok → the real binary in libexec
-scripts/prepare-source.sh    fetch + patch (idempotent, stamped)
-scripts/rebase-patches.sh    re-target patches/ at a new upstream sha
-scripts/build-ios.sh         cargo --target aarch64-apple-ios, verify Mach-O
-scripts/package-deb.sh       stage + ldid + dpkg-deb + verify
-scripts/install-device.sh    install over SSH and smoke-test (dev only)
-build/                       everything generated; not source
-vendor/nono/                 pinned nono 0.53.0 with the unsupported-OS dedup key fix
-```
-
-## Build & verify
-
-- `make check` — script syntax, config sanity, patch set, packaging inputs
-- `make source` — fetch + patch; fails loudly if a patch no longer applies
-- `make rebase-patches REF=<sha>` — when `make source` or `Follow upstream`
-  fails on a patch: fuzz-applies `patches/` onto `<sha>` in `build/rebase` and
-  lists the `*.rej`. Fix those by hand in `build/rebase` (usually reflowed
-  comments), delete the `.rej`, rerun with `WRITE=1` to rewrite and re-verify
-  `patches/`, then move the pin (`scripts/follow-upstream.sh`) and `make check`.
-- `make build` — cross-compile and verify the Mach-O is iOS
-- `make debs` — both packages plus `SHA256SUMS`; what CI releases
-- Release runners must install DotSlash before `make debs`; the pinned
-  grok-build tree's `bin/protoc` is a DotSlash launcher.
-- Keep nono pinned at 0.53.0 and routed through `vendor/nono`: its upstream
-  macOS/Linux-only dedup key does not compile for iOS, while the unsupported
-  iOS sandbox path still needs the crate to build.
-- iOS release builds must skip upstream's target-specific ripgrep bundle and
-  depend on Procursus `ripgrep`; both consumers already fall back to `rg` on
-  `PATH`, and ripgrep publishes no iOS release asset for the build scripts.
-- Treat iOS as an Apple home-directory platform in workspace classification;
-  otherwise the unconditional classifier call has no target implementation.
-- Keep `pprof` and its Unix CPU-profiler implementation out of iOS builds;
-  pprof 0.15 has no iOS backend, so the existing unsupported-runtime path is
-  the truthful platform contract.
-- Compile `xai-grok-voice` without its `audio` feature on iOS: upstream has no
-  iOS capture backend, and the no-audio feature already exposes capture as
-  unsupported without inventing a platform implementation.
-- On iOS, skip `dark-light` desktop detection and continue through the existing
-  environment/OSC 11 chain; dark-light's unsupported-target API has a different
-  return type and no meaningful iOS system appearance result.
-- On iOS the clipboard route is OSC 52 only (`patches/0011`). Upstream emits
-  OSC 52 for Linux/SSH/tmux/containers and otherwise trusts the native leg,
-  but a command-line process has no pasteboard on iOS — `arboard`'s non-macOS
-  backend is X11/Wayland and has nothing to connect to — so a copy silently
-  went nowhere. The terminal emulator (iGhostVT) writes the pasteboard from
-  the sequence; the native leg is off so no X11 connect is attempted.
-- `TERM_PROGRAM=iGhostVT` / `iGhostty` maps to the Ghostty terminal brand
-  (`patches/0012`): it is libghostty's core, and an unknown brand made the
-  copy feedback call a delivered OSC 52 write a failure.
-- Ship desktop-only bundled skill names (Office, game-asset, resume-from-other-
-  agents) in `packaging/etc/grok/managed_config.toml` under `[skills] ignore`
-  and `disabled`. Do not vendor those trees or add them via `[skills] paths`;
-  iOS does not provide them. Keep the lists even though `patches/0010` skips
-  bundled discovery, so a re-extracted `~/.grok/bundled/` cache stays inert.
-- `make install` — install on an attached device and run `--version`.
-  Over USB: `iproxy 4422:2222 &`
-
-Test by installing, never by copying a binary onto `/var/mobile`. A copied
-binary runs with its entitlements ignored (trustcache never saw it).
-
-The aggregate dual-package target owns the expensive build once and feeds its
-one payload to both layout packagers. Release checksums and directory-based
-device installs select the exact package id, current version, and architecture;
-never use a broad `*.deb` match that can absorb stale artifacts.
-
-Because `UPSTREAM_REF` is a full commit SHA, source preparation may reuse that
-exact object from the local checkout; fetch only when the object is absent,
-then still resolve and verify the checked-out commit before patching.
-
-The public source repository has no release tags. Follow the official npm
-`latest` version, then select the newest npm-published stable public source
-sync at or below that channel whose lockstepped `xai-grok-version` crate
-matches it. Validate the full patch stack before changing configuration,
-and never infer stable status from public `main`.
-
-For a package-managed iOS executable, disable the product's background
-self-updater and make its manual update command direct users to the bootstrap's
-package manager. A downloaded replacement would bypass dpkg's layout,
-entitlement signing, and trust-cache registration even if the bytes could run.
-
-A tag pushed with a workflow's built-in GitHub token does not reliably start a
-second release workflow. The upstream-following workflow must publish its
-already-verified artifacts itself and retain an idempotent recovery path for a
-tag that exists without its corresponding GitHub Release.
-
-Before recovering a missing Release for an existing tag, peel the tag to its
-commit and require it to equal the checked-out build commit. Never attach
-artifacts built from current branch state to a tag that points somewhere else.
-
-## The owngoal-packages contract
-
-Same as kk: a non-draft, non-prerelease tag `vX.Y.Z`; assets whose names end
-in `iphoneos-arm64.deb` / `iphoneos-arm64e.deb`; a `SHA256SUMS` of bare names.
+- **libSystem**: `dlopen` rewrites macOS `/Versions/<X>/` framework paths to
+  unversioned iOS paths and redirects shimmed macOS-only framework lookups to
+  `RTLD_DEFAULT`.
+- **Security**: `SecTrustSettingsCopyCertificates` /
+  `SecTrustSettingsCopyTrustSettings` return `errSecNoTrustSettings` (`-25263`)
+  so TLS falls back cleanly to iOS trust anchors and `SSL_CERT_FILE`;
+  `SessionGetInfo` reports a non-GUI session.
+- **CoreGraphics**: macOS display/HID state queries (`CGMainDisplayID`,
+  `CGDisplayCopyDisplayMode`, `CGDisplayModeGetRefreshRate`,
+  `CGDisplayModeRelease`, `CGEventSourceFlagsState`) return safe defaults.
+- **CoreServices**: `FSEventStream*` / `FSEvents*` return a benign dummy stream
+  so config/workspace watchers do not abort startup.
+- **IOKit**: power-assertion and sleep-notification calls (`IOPMAssertion*`,
+  `IORegisterForSystemPower`, `IONotificationPort*`, `IOServiceClose`, etc.)
+  succeed or report unavailable without crashing.
+- **AudioUnit & CoreAudio HAL**: voice capture symbols report unsupported so
+  the TUI remains unaffected.
 
 ## RootHide signing and launcher checks
 
 RootHide's official Developer README requires both
 `com.apple.private.security.storage.AppBundles` and
-`com.apple.private.security.storage.AppDataContainers`, in addition to the
-platform and no-sandbox entitlements. Keep these in the executable signature
-and verify the extracted signature after packaging; a correct package layout
-alone does not establish access to RootHide's app-container installation path.
-Source: https://github.com/roothide/Developer/blob/main/README.md
+`com.apple.private.security.storage.AppDataContainers`, in addition to
+`platform-application`, `com.apple.private.security.no-sandbox`, and
+`com.apple.private.security.container-required = false`. Keep these in both the
+launcher and payload signatures and verify the extracted entitlements after
+packaging.
 
-For payloads that do not use vroot, the Mach-O launcher asks RootHide's
-`/usr/lib/libroot.dylib` for the physical bootstrap root, then exports physical
-PATH, SHELL and default CA/browser paths. The rootless build compiles in
-`/var/jb` and does not load libroot. Preserve explicit CA/browser settings and
-already physical or custom SHELL paths. `execv` is intentional in this tiny,
-single-threaded launcher: replacing it with a shell script breaks direct
-execution from fish because the kernel cannot resolve RootHide's `/bin/sh`
-shebang. Both launcher and payload are separately signed. Test the installed
-package from sh, zsh and fish on a RootHide device.
-Do not add vroot to a payload while retaining a launcher that exports physical
-paths: the filesystem view must remain consistent across the boundary.
+For payloads that do not use vroot, the Mach-O launcher
+(`packaging/grok.launcher.c`) resolves the physical bootstrap root via:
+1. Compile-time `OG_STATIC_PREFIX` (`/var/jb` on rootless).
+2. `@executable_path/../lib/libroot.dylib` (`libroot_get_jbroot_prefix`) on
+   RootHide installations that ship `libroot`.
+3. `_NSGetExecutablePath` + `realpath`, stripping `/usr/bin/grok`, so RootHide
+   environments without `libroot.dylib` still resolve the physical jbroot
+   reliably.
+
+The launcher exports physical `PATH`, `SHELL`, `GROK_SHELL`, `SSL_CERT_FILE`,
+`BROWSER`, `GROK_MANAGED_CONFIG`, `GROK_SANDBOX=off`,
+`GROK_CLIPBOARD_NO_NATIVE_READ=1`, normalizes `TERM_PROGRAM=iGhostVT|iGhostty`
+to `ghostty`, forces `GROK_DISABLE_AUTOUPDATER=1` / `GROK_AUTO_UPDATE=0`, and
+intercepts `grok update` to direct users to their package manager. `execv` in a
+Mach-O launcher is intentional: a shell script breaks direct execution from
+fish on RootHide because the kernel cannot resolve `/bin/sh`.
+
+Ship desktop-only bundled skill names in
+`packaging/etc/grok/managed_config.toml` under `[skills] ignore` and
+`disabled`, and keep `scripts/check-skill-policy.sh` enforced in `make check`
+and `scripts/package-deb.sh`.
+
+## Layout
+
+```
+configuration/upstream.env   pinned npm package, version, SHA-512 integrity, MIN_IOS
+configuration/version.txt    package version
+shim/compat.m                iOS compatibility shim compiled to s.dylib
+packaging/DEBIAN/control     control template (@PLACEHOLDER@ substituted)
+packaging/etc/grok/managed_config.toml  system defaults (vendor scans off, desktop bundles ignored)
+packaging/grok.entitlements  entitlements signed onto launcher and payload
+packaging/grok.launcher.c    Mach-O /usr/bin/grok → libexec/grok/grok
+scripts/fetch-upstream.sh    npm pack + SHA-512 verification + brotli decompress
+scripts/patch-binary.mjs     in-place Mach-O platform + dylib path rewriter
+scripts/test-patch-binary.mjs  unit tests for patch-binary.mjs
+scripts/verify-imports.py    full arm64-apple-ios$MIN_IOS symbol link verifier
+scripts/build-ios.sh         patch binary + compile s*.dylib + verify all imports
+scripts/package-deb.sh       stage + ldid + dpkg-deb + verify
+scripts/follow-upstream.sh   validate newer npm stable release before repinning
+scripts/install-device.sh    install over SSH and smoke-test (dev only)
+build/                       generated; not source
+```
+
+## Build & verify
+
+- `make check` — shell syntax, patcher unit tests, config sanity, entitlements,
+  depiction JSON, release notes, and skill policy
+- `make fetch` — download, verify SHA-512 integrity, and decompress upstream
+- `make build` — retarget Mach-O to iOS, compile `s.dylib` + aliases, link-check
+  every imported symbol
+- `make debs` — both packages plus `SHA256SUMS`; what CI releases
+- `make follow-upstream` — check `@xai-official/grok@latest`, resolve the
+  matching `@xai-official/grok-darwin-arm64` version, validate a full `make check
+  debs` in a scratch tree, and update the pin only if green
+
+## Upstream tracking & release contract
+
+Follow `@xai-official/grok@latest` (not `@xai-official/grok-darwin-arm64@latest`,
+whose dist-tag may lag) and resolve `@xai-official/grok-darwin-arm64@<version>`.
+A tag pushed with a workflow's built-in GitHub token does not reliably start a
+second release workflow; `follow-upstream.yml` publishes its verified artifacts
+directly and retains an idempotent recovery path for a tag without a Release
+after verifying `tag^{commit} == HEAD`.
+
+Same owngoal-packages contract: non-draft, non-prerelease tag `vX.Y.Z`; assets
+ending in `iphoneos-arm64.deb` / `iphoneos-arm64e.deb`; `SHA256SUMS` of bare
+names.
